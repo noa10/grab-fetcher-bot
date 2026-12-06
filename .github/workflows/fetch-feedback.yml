@@ -1,0 +1,119 @@
+name: Daily Grab feedback sync
+
+# Fetches GrabFood reviews once a day and mirrors them into the storefront.
+#
+# The order bot's workflow (fetch-orders.yml.disabled) is intraday and gated to
+# trading hours; reviews trickle in around the clock and are not worth a portal
+# login every five minutes, so this runs once at 19:30 UTC = 03:30 MYT, in the
+# quiet window after the order bot's hours.
+#
+# What it writes:
+#   - MongoDB `feedback` (system of record, keyed on reviewID, content-hashed)
+#   - Supabase `grab_reviews` (only the columns madkrapow.com renders), which is
+#     what the homepage "Loved on GrabFood" section reads.
+
+on:
+  schedule:
+    - cron: '30 19 * * *'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'How many days of reviews to fetch'
+        required: false
+        default: '90'
+      all:
+        description: 'Backfill full history instead of a day window'
+        type: boolean
+        required: false
+        default: false
+
+# Never let two runs drive the same merchant session at once: a second login
+# while the first is live is exactly what trips Grab's rate limiting.
+concurrency:
+  group: feedback-sync
+  cancel-in-progress: false
+
+# Least privilege: this job only reads the repo and talks to external services.
+permissions:
+  contents: read
+
+jobs:
+  feedback:
+    name: Fetch and mirror reviews
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: Production
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Chrome system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            fonts-liberation \
+            libasound2t64 \
+            libatk-bridge2.0-0 \
+            libatk1.0-0 \
+            libatspi2.0-0 \
+            libcups2 \
+            libdbus-1-3 \
+            libdrm2 \
+            libgtk-3-0 \
+            libnspr4 \
+            libnss3 \
+            libwayland-client0 \
+            libxcomposite1 \
+            libxdamage1 \
+            libxfixes3 \
+            libxkbcommon0 \
+            libxrandr2 \
+            xvfb
+
+      - name: Install dependencies
+        run: npm ci
+        env:
+          # The next step installs Chrome for Testing at the revision this
+          # puppeteer pins, so the ~150 MB download in postinstall is wasted.
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+
+      - name: Install Chrome for Testing
+        run: npx puppeteer browsers install chrome
+
+      - name: Fetch reviews and sync to the storefront
+        env:
+          GRAB_USERNAME: ${{ secrets.GRAB_USERNAME }}
+          GRAB_PASSWORD: ${{ secrets.GRAB_PASSWORD }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          NODE_ENV: production
+          HEADLESS_MODE: 'true'
+          LOG_LEVEL: info
+        # xvfb-run keeps Chrome happy on a runner with no display. The window is
+        # an input so a manual dispatch can backfill without editing the file.
+        run: |
+          if [ "${{ inputs.all }}" = "true" ]; then
+            xvfb-run -a --server-args="-screen 0 1280x1024x24" npm run fetch-feedback -- --all
+          else
+            xvfb-run -a --server-args="-screen 0 1280x1024x24" npm run fetch-feedback -- --days "${{ inputs.days || '90' }}"
+          fi
+
+      # The runner logs which reviews it saw and what the Supabase mirror did;
+      # keeping that on a failed run is the only way to tell a portal problem
+      # apart from a storefront one.
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: feedback-logs-${{ github.run_number }}
+          path: logs/
+          retention-days: 7
+          if-no-files-found: ignore
