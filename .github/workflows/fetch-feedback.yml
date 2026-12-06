@@ -85,7 +85,16 @@ jobs:
           PUPPETEER_SKIP_DOWNLOAD: 'true'
 
       - name: Install Chrome for Testing
-        run: npx puppeteer browsers install chrome
+        # `initBrowser` picks the @sparticuz build (a serverless binary) whenever
+        # NODE_ENV is production, and that build cannot launch on a runner. The
+        # explicit executable path takes precedence over that branch, so hand it
+        # the Chrome this repo's puppeteer just installed.
+        run: |
+          npx puppeteer browsers install chrome
+          CHROME_PATH="$(node -e "process.stdout.write(require('puppeteer').executablePath())")"
+          test -x "$CHROME_PATH" || { echo "puppeteer has no Chrome at $CHROME_PATH"; exit 1; }
+          echo "PUPPETEER_EXECUTABLE_PATH=$CHROME_PATH" >> "$GITHUB_ENV"
+          echo "Chrome: $CHROME_PATH"
 
       - name: Fetch reviews and sync to the storefront
         env:
