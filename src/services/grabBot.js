@@ -212,6 +212,39 @@ class GrabBot {
     return isUsableField(rect);
   }
 
+  /**
+   * Click the first field that both exists and has real size, re-querying on
+   * every attempt. The Grab login SPA replaces its inputs between steps, so a
+   * handle captured a second earlier is often detached by click time — the
+   * query-then-click in one attempt keeps that window tiny, and the retry
+   * covers the render that lands in between. Returns true if something got
+   * focus, so the caller can type straight into it.
+   */
+  async clickUsableField(selectors, attempts = 3) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      for (const selector of selectors) {
+        let handle = null;
+        try {
+          handle = await this.page.$(selector);
+          if (!handle) continue;
+          const rect = await handle.evaluate((el) => {
+            const r = el.getBoundingClientRect();
+            return { width: r.width, height: r.height };
+          });
+          if (!isUsableField(rect)) continue;
+          await handle.click();
+          return true;
+        } catch (e) {
+          if (!/detached|not clickable|not visible/i.test(e.message || '')) {
+            logger.puppeteer(`Field click failed (${selector}): ${e.message}`);
+          }
+        }
+      }
+      await sleep(400);
+    }
+    return false;
+  }
+
   async saveCookies() {
     try {
       const cookies = await this.page.cookies();
@@ -329,7 +362,16 @@ class GrabBot {
       }
 
       logger.puppeteer('Entering username...');
-      const usernameSelectorStr = 'input#Username, input[name="username"], input[name="email"], input[type="email"], input[id*="email"], input[id*="username"], input[placeholder*="username"], input[placeholder*="Username"]';
+      const usernameSelectors = [
+        'input#Username',
+        'input[name="username"]',
+        'input[name="email"]',
+        'input[type="email"]',
+        'input[id*="email"]',
+        'input[id*="username"]',
+        'input[placeholder*="username"]',
+        'input[placeholder*="Username"]',
+      ];
 
       // Which screen appears depends on what the persistent profile remembers.
       // A profile that has logged in before now gets Grab's saved-account
@@ -347,14 +389,13 @@ class GrabBot {
       }
 
       if (entry === 'username') {
-        const usernameInput = await this.page.$(usernameSelectorStr);
-        if (!usernameInput) {
+        const focused = await this.clickUsableField(usernameSelectors);
+        if (!focused) {
           throw new Error('Could not find username input field');
         }
 
-        await usernameInput.click();
         await sleep(500);
-        await usernameInput.type(username, { delay: 100 });
+        await this.page.keyboard.type(username, { delay: 100 });
         await sleep(randomDelay(500, 1000));
 
         logger.puppeteer('Clicking Continue button (step 1)...');
@@ -392,44 +433,16 @@ class GrabBot {
         'input[type="password"]',
         'input[name="password"]',
         'input[placeholder="Password"]',
+        'input[placeholder*="assword"]',
         'input[id*="password"]'
       ];
 
-      let passwordInput = null;
-      for (const selector of passwordSelectors) {
-        try {
-          const candidate = await this.page.$(selector);
-          if (!candidate) continue;
-          // The username step carries a collapsed password input; typing into
-          // that one submits nothing, so skip anything without real size.
-          const rect = await candidate.evaluate((el) => {
-            const r = el.getBoundingClientRect();
-            return { width: r.width, height: r.height };
-          });
-          if (!isUsableField(rect)) continue;
-          passwordInput = candidate;
-          break;
-        } catch (e) {}
-      }
+      // Clicks the field instead of keeping a handle: this page re-renders
+      // between the challenge appearing and the field being used, and a stale
+      // handle throws "Node is detached from document" inside click().
+      const passwordFocused = await this.clickUsableField(passwordSelectors);
 
-      if (!passwordInput) {
-        // evaluateHandle returns a CdpJSHandle, NOT an ElementHandle, so .click()
-        // does not exist on it — convert with asElement() before using it. The old
-        // code kept the raw handle and crashed with "passwordInput.click is not a
-        // function", masking the real cause (the portal never showed a password
-        // field, e.g. "Account Not Found" for an unknown username).
-        const handle = await this.page.evaluateHandle(() => {
-          const inputs = Array.from(document.querySelectorAll('input'));
-          return inputs.find(input =>
-            input.type === 'password' ||
-            input.placeholder?.toLowerCase().includes('password') ||
-            input.name?.toLowerCase().includes('password')
-          ) || null;
-        });
-        passwordInput = handle && handle.asElement ? handle.asElement() : null;
-      }
-
-      if (!passwordInput) {
+      if (!passwordFocused) {
         // Nothing to type into. Name the actual portal state so the log points at
         // the credentials rather than at the scraper.
         const accountNotFound = await this.page.evaluate(() =>
@@ -441,7 +454,6 @@ class GrabBot {
         throw new Error('Login failed - no password field appeared (check credentials)');
       }
 
-      await passwordInput.click();
       await sleep(300);
       await this.page.keyboard.down('Control');
       await this.page.keyboard.press('a');
@@ -622,14 +634,23 @@ class GrabBot {
   }
 
   async clickButtonByText(text) {
+    // The login SPA replaces its buttons on every step, so a handle can detach
+    // between the query and the click. That is recoverable — the in-page click
+    // below re-queries inside the document in one pass — so it must not throw.
     try {
       const button = await this.page.$(`button::-p-text(${text})`);
       if (button) {
         await button.click();
         return true;
       }
+    } catch (error) {
+      if (!/detached/i.test(error.message || '')) {
+        logger.puppeteer(`Button click failed for "${text}": ${error.message}`);
+      }
+    }
 
-      await this.page.evaluate((btnText) => {
+    try {
+      const clicked = await this.page.evaluate((btnText) => {
         const buttons = Array.from(document.querySelectorAll('button'));
         const targetBtn = buttons.find(btn =>
           btn.textContent.toLowerCase().trim().includes(btnText.toLowerCase())
@@ -641,7 +662,8 @@ class GrabBot {
         return false;
       }, text);
 
-      return true;
+      if (!clicked) logger.puppeteer(`No button matching "${text}" found`);
+      return clicked;
     } catch (error) {
       logger.error(`Failed to click button "${text}":`, error);
       throw error;
