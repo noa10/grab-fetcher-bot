@@ -89,7 +89,7 @@ jobs:
       # account and re-do the full credential flow every run. The profile holds
       # the session cookies and the device identity that stop both.
       - name: Restore browser profile
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .browser-profile
           key: browser-profile-${{ github.run_id }}
@@ -133,7 +133,7 @@ jobs:
       # restore-keys prefix above means tomorrow's run picks this one up.
       - name: Save browser profile
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .browser-profile
           key: browser-profile-${{ github.run_id }}
