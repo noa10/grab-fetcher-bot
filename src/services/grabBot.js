@@ -8,6 +8,7 @@ const {
   getRandomUserAgent,
   retryWithBackoff
 } = require('../utils/helpers');
+const { classifyLoginPage, isUsableField } = require('./loginPageState');
 
 // A persistent Chromium profile is what makes the portal session survive between
 // runs. Without it every poll is a brand-new browser: Grab sees a new device and
@@ -152,17 +153,17 @@ class GrabBot {
       let state;
       try {
         state = await this.page.evaluate(() => {
-          const visible = (sel) => {
+          const rect = (sel) => {
             const el = document.querySelector(sel);
-            if (!el) return false;
+            if (!el) return null;
             const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
+            return { width: r.width, height: r.height };
           };
           const body = document.body ? document.body.innerText : '';
           return {
             url: location.href,
-            password: visible('input[type="password"]'),
-            username: visible('input#Username, input[name="username"], input[name="email"], input[type="email"]'),
+            passwordRect: rect('input[type="password"]'),
+            usernameRect: rect('input#Username, input[name="username"], input[name="email"], input[type="email"]'),
             savedAccounts: location.pathname.includes('/saved-accounts') ||
               /ready to jump back in/i.test(body),
             onPortal: location.hostname === 'merchant.grab.com' &&
@@ -176,11 +177,16 @@ class GrabBot {
         continue;
       }
 
-      if (state.onPortal) return 'portal';
-      if (state.password) return 'password';
-      if (state.username) return 'username';
+      // Sizes, not mere presence: the username step also ships a collapsed
+      // password input (174x6), and counting that as "password step" made the
+      // bot skip the username, submit a bare password and bounce back to the
+      // login page. See services/loginPageState.js for the measurements.
+      const gate = classifyLoginPage(state);
+      if (gate === 'portal') return 'portal';
+      if (gate === 'username') return 'username';
+      if (gate === 'password') return 'password';
 
-      if (state.savedAccounts && !clickedContinue) {
+      if (gate === 'saved-accounts' && !clickedContinue) {
         logger.puppeteer('Saved-account chooser detected — clicking Continue to reach the password step');
         await this.clickButtonByText('Continue');
         clickedContinue = true;
@@ -193,6 +199,17 @@ class GrabBot {
 
     logger.puppeteer(`Login gate did not settle within ${timeout}ms (url: ${this.page.url()})`);
     return 'unknown';
+  }
+
+  /** True when the password challenge is showing a field that can be typed into. */
+  async isPasswordFieldUsable() {
+    const rect = await this.page.evaluate(() => {
+      const input = document.querySelector('input[type="password"], input[name="password"]');
+      if (!input) return null;
+      const r = input.getBoundingClientRect();
+      return { width: r.width, height: r.height };
+    });
+    return isUsableField(rect);
   }
 
   async saveCookies() {
@@ -356,12 +373,7 @@ class GrabBot {
       // The Grab login page is an SPA: clicking Continue does not trigger a real
       // page load, so waitForNavigation always burned its full timeout. Poll for
       // the password field instead and only fall back to waiting on navigation.
-      const passwordVisible = await this.page.evaluate(() => {
-        const input = document.querySelector('input[type="password"], input[name="password"]');
-        if (!input) return false;
-        const rect = input.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      });
+      const passwordVisible = await this.isPasswordFieldUsable();
 
       if (!passwordVisible) {
         try {
@@ -386,8 +398,17 @@ class GrabBot {
       let passwordInput = null;
       for (const selector of passwordSelectors) {
         try {
-          passwordInput = await this.page.$(selector);
-          if (passwordInput) break;
+          const candidate = await this.page.$(selector);
+          if (!candidate) continue;
+          // The username step carries a collapsed password input; typing into
+          // that one submits nothing, so skip anything without real size.
+          const rect = await candidate.evaluate((el) => {
+            const r = el.getBoundingClientRect();
+            return { width: r.width, height: r.height };
+          });
+          if (!isUsableField(rect)) continue;
+          passwordInput = candidate;
+          break;
         } catch (e) {}
       }
 
