@@ -5,6 +5,7 @@ const database = require('./config/database');
 const Feedback = require('./models/Feedback');
 const GrabBot = require('./services/grabBot');
 const FeedbackService = require('./services/feedbackService');
+const supabaseFeedbackSync = require('./services/supabaseFeedbackSync');
 
 /**
  * Fetch customer reviews once and upsert them into Mongo.
@@ -18,6 +19,7 @@ const FeedbackService = require('./services/feedbackService');
  *   npm run fetch-feedback -- --days 30    # narrower window
  *   npm run fetch-feedback -- --all        # full history backfill
  *   npm run fetch-feedback -- --dry-run    # fetch, report, write nothing
+ *   npm run fetch-feedback -- --no-supabase # skip the storefront mirror
  */
 class FeedbackRunner {
   constructor(options = {}) {
@@ -26,6 +28,9 @@ class FeedbackRunner {
     this.dryRun = !!options.dryRun;
     this.backfillAll = !!options.all;
     this.days = options.days ? parseInt(options.days, 10) : null;
+    // Mirrors --dry-run's intent for the storefront mirror only: useful for a
+    // run that must not touch production while debugging the portal side.
+    this.skipStorefrontSync = !!options.skipStorefrontSync;
     if (this.days !== null && (!Number.isInteger(this.days) || this.days <= 0)) {
       // Defence in depth: parseArgs already rejects these from the CLI, but the
       // class is also constructed directly (tests, future callers) so a bad value
@@ -114,10 +119,14 @@ class FeedbackRunner {
         );
       }
 
+      // Mirror into the public storefront table. Runs after the Mongo write so
+      // the system of record is already safe, and never fails the run.
+      const storefrontSync = await this.syncToStorefront(reviews);
+
       await this.reportWorstAspects();
 
       logger.performance('Feedback fetch cycle', startTime);
-      return { success: true, ...result, overview };
+      return { success: true, ...result, overview, storefrontSync };
     } catch (error) {
       logger.error('Error during feedback fetch cycle:', error);
       logger.performance('Feedback fetch cycle (error)', startTime);
@@ -215,6 +224,42 @@ class FeedbackRunner {
     return { total: reviews.length, inserted, updated, unchanged, failed };
   }
 
+  /**
+   * Mirror the reviews into the Mad Krapow storefront database.
+   *
+   * Mongo is the system of record; this is a read-only public projection for the
+   * homepage review section. A failure here (missing credentials, Supabase down,
+   * RLS misconfigured) must never fail the fetch job, so everything is caught
+   * and reported as an operational warning.
+   */
+  async syncToStorefront(reviews) {
+    if (this.dryRun) {
+      logger.feedback(`DRY RUN — would mirror ${reviews.length} review(s) to Supabase`);
+      return { configured: true, attempted: 0, synced: 0, skipped: 0, failed: 0, dryRun: true };
+    }
+    if (this.skipStorefrontSync) {
+      logger.feedback('Storefront sync skipped (--no-supabase)');
+      return null;
+    }
+
+    try {
+      const result = await supabaseFeedbackSync.syncReviews(reviews);
+      if (!result.configured) return result;
+
+      logger.feedback(
+        `Storefront mirror: ${result.synced}/${result.attempted} review(s) synced` +
+        (result.skipped > 0 ? `, ${result.skipped} skipped as invalid` : '') +
+        (result.failed > 0 ? `, ${result.failed} failed` : '')
+      );
+      return result;
+    } catch (error) {
+      // syncReviews already swallows per-batch errors; this covers anything
+      // unexpected (a non-array payload, a bug in the mapping).
+      logger.error(`Storefront mirror failed (non-fatal): ${error.message}`);
+      return { configured: true, attempted: 0, synced: 0, skipped: 0, failed: 0, error: error.message };
+    }
+  }
+
   /** Log the aspects customers complain about — the actionable part. */
   async reportWorstAspects() {
     if (this.dryRun) return;
@@ -266,7 +311,12 @@ class FeedbackRunner {
  * @throws {Error} with a usage message on bad input.
  */
 function parseArgs(args) {
-  const options = { dryRun: args.includes('--dry-run'), all: args.includes('--all'), days: null };
+  const options = {
+    dryRun: args.includes('--dry-run'),
+    all: args.includes('--all'),
+    days: null,
+    skipStorefrontSync: args.includes('--no-supabase'),
+  };
 
   const daysIdx = args.indexOf('--days');
   if (daysIdx === -1) return options;
@@ -303,7 +353,7 @@ async function main() {
     // Before init(): the logger may not be ready and no browser should launch for
     // a command that cannot succeed.
     console.error(`Argument error: ${error.message}`);
-    console.error('Usage: node src/feedback-runner.js [--days N | --all] [--dry-run]');
+    console.error('Usage: node src/feedback-runner.js [--days N | --all] [--dry-run] [--no-supabase]');
     process.exit(2);
   }
 
