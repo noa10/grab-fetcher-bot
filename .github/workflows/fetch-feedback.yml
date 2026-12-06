@@ -91,7 +91,9 @@ jobs:
         # the Chrome this repo's puppeteer just installed.
         run: |
           npx puppeteer browsers install chrome
-          CHROME_PATH="$(node -e "process.stdout.write(require('puppeteer').executablePath())")"
+          # executablePath() resolves a Promise in puppeteer 25; write it only
+          # once it has settled, or node refuses to print it.
+          CHROME_PATH="$(node -e "require('puppeteer').executablePath().then((p) => process.stdout.write(String(p)))")"
           test -x "$CHROME_PATH" || { echo "puppeteer has no Chrome at $CHROME_PATH"; exit 1; }
           echo "PUPPETEER_EXECUTABLE_PATH=$CHROME_PATH" >> "$GITHUB_ENV"
           echo "Chrome: $CHROME_PATH"
