@@ -187,6 +187,14 @@ the quiet window after the order bot's trading hours (11:00–15:00 and
 17:00–22:00 MYT, 11:00–12:30 on Fridays) so the two never compete for the
 portal. Reviews trickle in rather than spiking, so a daily poll loses nothing.
 
+`.github/workflows/fetch-feedback.yml` runs it on GitHub Actions with that
+schedule (plus a manual **Run workflow** button that accepts `days` or an `all`
+backfill). It needs the `Production` environment secrets `GRAB_USERNAME`,
+`GRAB_PASSWORD`, `MONGODB_URI` and — for the storefront mirror — `SUPABASE_URL`
+and `SUPABASE_SERVICE_ROLE_KEY` (the project URL and service role key of the
+Supabase project that holds `grab_reviews`). Without the two Supabase secrets the
+MongoDB side still runs and the mirror logs that it is unconfigured.
+
 > **One-time backfill:** the default 90-day window only returns 13 reviews, so a
 > fresh install captures just recent history. Run `--all` once to pull the full
 > archive — 124 reviews back to 2023-05-16 as of 2026-10-03.
