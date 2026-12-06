@@ -84,6 +84,18 @@ jobs:
           # puppeteer pins, so the ~150 MB download in postinstall is wasted.
           PUPPETEER_SKIP_DOWNLOAD: 'true'
 
+      # Grab treats every new browser profile as a new device and emails a login
+      # alert, so a runner that starts from scratch each day would spam the
+      # account and re-do the full credential flow every run. The profile holds
+      # the session cookies and the device identity that stop both.
+      - name: Restore browser profile
+        uses: actions/cache/restore@v4
+        with:
+          path: .browser-profile
+          key: browser-profile-${{ github.run_id }}
+          restore-keys: |
+            browser-profile-
+
       - name: Install Chrome for Testing
         # `initBrowser` picks the @sparticuz build (a serverless binary) whenever
         # NODE_ENV is production, and that build cannot launch on a runner. The
@@ -117,14 +129,26 @@ jobs:
             xvfb-run -a --server-args="-screen 0 1280x1024x24" npm run fetch-feedback -- --days "${{ inputs.days || '90' }}"
           fi
 
+      # Save with a fresh run_id key so the profile always advances; the
+      # restore-keys prefix above means tomorrow's run picks this one up.
+      - name: Save browser profile
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .browser-profile
+          key: browser-profile-${{ github.run_id }}
+
       # The runner logs which reviews it saw and what the Supabase mirror did;
       # keeping that on a failed run is the only way to tell a portal problem
-      # apart from a storefront one.
+      # apart from a storefront one. The login-error screenshot is often the
+      # whole answer when Grab refuses a datacenter session.
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: feedback-logs-${{ github.run_number }}
-          path: logs/
+          path: |
+            logs/
+            screenshots/
           retention-days: 7
           if-no-files-found: ignore

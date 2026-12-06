@@ -15,6 +15,7 @@ const FILES = [
   './state-sync.test.js',
   './feedback.test.js',
   './supabase-sync.test.js',
+  './login-page-state.test.js',
   './api-session.test.js',
   './serverless-auth.test.js',
   './reviews-api.test.js',
