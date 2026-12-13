@@ -324,7 +324,7 @@ class GrabBot {
     return true;
   }
 
-  async login() {
+  async login(options = {}) {
     try {
       logger.puppeteer('Starting login process...');
 
@@ -334,8 +334,13 @@ class GrabBot {
 
       // Reuse the session stored in the profile before typing credentials. This is
       // what stops the device-login email flood: a valid session means no new
-      // device event at Grab.
-      if (await this.tryReuseSession()) {
+      // device event at Grab. Callers that have just proved the session is stale
+      // (e.g. the feedback runner's overview probe) pass { force: true } to skip
+      // the reuse check and go straight to credentials.
+      const force = options === true || options.force === true;
+      if (force) {
+        logger.puppeteer('Forced login requested — skipping session reuse');
+      } else if (await this.tryReuseSession()) {
         return true;
       }
 

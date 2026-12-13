@@ -1,6 +1,7 @@
 require('dotenv').config();
 
 const logger = require('./utils/logger');
+const { sleep } = require('./utils/helpers');
 const database = require('./config/database');
 const Feedback = require('./models/Feedback');
 const GrabBot = require('./services/grabBot');
@@ -46,9 +47,44 @@ class FeedbackRunner {
 
     await this.bot.initBrowser();
     await this.bot.login();
-    logger.feedback('Logged into Grab Merchant portal');
 
     this.service = new FeedbackService(this.bot.getPage());
+
+    // Session reuse can false-positive: the portal SPA renders its shell even
+    // when the restored cookie snapshot is stale, so the feedback page's XHR
+    // returns the HTML login page ("Unexpected token '<'") and the CSRF capture
+    // never sees a request. The CSRF-free overview endpoint is a reliable probe
+    // for a genuinely authenticated session — verify it before the real fetch
+    // and force one full login if it fails. This was the daily 19:30 UTC
+    // first-attempt failure: exit 1, then the systemd retry logged in properly
+    // and succeeded two minutes later.
+    //
+    // login() can return while the post-login redirect is still in flight, so a
+    // probe can hit "Execution context was destroyed" through no fault of the
+    // session. Retry that specific race once before spending a full login.
+    const probeSession = async () => {
+      await sleep(1500);
+      try {
+        await this.service.fetchOverview(this.getWindow());
+      } catch (e) {
+        if (!/Execution context was destroyed|navigat/i.test(e.message)) throw e;
+        await sleep(2000);
+        await this.service.fetchOverview(this.getWindow());
+      }
+    };
+
+    try {
+      await probeSession();
+      logger.feedback('Session verified against the feedback API');
+    } catch (e) {
+      logger.feedback(`Session probe failed (${e.message}) — forcing a full login`);
+      await this.bot.login({ force: true });
+      this.service = new FeedbackService(this.bot.getPage());
+      await this.service.fetchOverview(this.getWindow());
+      logger.feedback('Session verified after forced login');
+    }
+
+    logger.feedback('Logged into Grab Merchant portal');
     return true;
   }
 
