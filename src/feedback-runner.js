@@ -1,6 +1,7 @@
 require('dotenv').config();
 
 const logger = require('./utils/logger');
+const { sleep } = require('./utils/helpers');
 const database = require('./config/database');
 const Feedback = require('./models/Feedback');
 const GrabBot = require('./services/grabBot');
@@ -23,7 +24,7 @@ const supabaseFeedbackSync = require('./services/supabaseFeedbackSync');
  */
 class FeedbackRunner {
   constructor(options = {}) {
-    this.bot = new GrabBot();
+    this.bot = options.bot || new GrabBot();
     this.service = null;
     this.dryRun = !!options.dryRun;
     this.backfillAll = !!options.all;
@@ -31,6 +32,13 @@ class FeedbackRunner {
     // Mirrors --dry-run's intent for the storefront mirror only: useful for a
     // run that must not touch production while debugging the portal side.
     this.skipStorefrontSync = !!options.skipStorefrontSync;
+    // Injectable so the probe / forced-login branches can be tested without a
+    // browser; production always uses the real service.
+    this.serviceFactory = options.serviceFactory || ((page) => new FeedbackService(page));
+    // The probe waits for the post-login redirect to settle, then retries once
+    // on a navigation race. Shortened to 0 in tests.
+    this.probeSettleMs = options.probeSettleMs ?? 1500;
+    this.probeRetryMs = options.probeRetryMs ?? 2000;
     if (this.days !== null && (!Number.isInteger(this.days) || this.days <= 0)) {
       // Defence in depth: parseArgs already rejects these from the CLI, but the
       // class is also constructed directly (tests, future callers) so a bad value
@@ -46,10 +54,84 @@ class FeedbackRunner {
 
     await this.bot.initBrowser();
     await this.bot.login();
-    logger.feedback('Logged into Grab Merchant portal');
 
-    this.service = new FeedbackService(this.bot.getPage());
+    this.service = this.serviceFactory(this.bot.getPage());
+    await this.verifySession();
+
+    logger.feedback('Logged into Grab Merchant portal');
     return true;
+  }
+
+  /**
+   * Prove the session is genuinely authenticated before fetching reviews.
+   *
+   * tryReuseSession() only checks that the portal SPA shell rendered, which is
+   * also true when the restored cookie snapshot is stale. The feedback page then
+   * receives the HTML login page instead of JSON, its reviews XHR never fires,
+   * and captureCsrfToken() fails — that was the daily 19:30 UTC first-attempt
+   * failure, with the systemd retry doing a full login and succeeding.
+   *
+   * The CSRF-free overview endpoint is the probe. It is only a sanity-check
+   * aggregate, so an outage or shape change must NOT kill the run: only an
+   * auth-shaped failure (401/403, or a 200 whose body is not JSON) justifies a
+   * full login. Anything else is logged and the run continues — fetchReviews()
+   * will fail loudly with a 403 that names CSRF-vs-session.
+   */
+  async verifySession() {
+    const probeSession = async () => {
+      // login() can return while the post-login redirect is still in flight, so
+      // a probe can hit "Execution context was destroyed" through no fault of
+      // the session. Retry that specific race once.
+      await sleep(this.probeSettleMs);
+      try {
+        await this.service.fetchOverview(this.getWindow());
+      } catch (e) {
+        if (!/Execution context was destroyed|navigat/i.test(e.message)) throw e;
+        await sleep(this.probeRetryMs);
+        await this.service.fetchOverview(this.getWindow());
+      }
+    };
+
+    try {
+      await probeSession();
+      logger.feedback('Session verified against the feedback API');
+      return true;
+    } catch (e) {
+      if (!FeedbackRunner.isAuthFailure(e)) {
+        logger.feedback(
+          `Session probe failed for a non-auth reason (${e.message}) — continuing; ` +
+          'fetchReviews will fail loudly if the session is bad'
+        );
+        return false;
+      }
+
+      logger.feedback(`Session probe failed with an auth error (${e.message}) — forcing a full login`);
+      await this.bot.login({ force: true });
+      this.service = this.serviceFactory(this.bot.getPage());
+
+      try {
+        await probeSession();
+        logger.feedback('Session verified after forced login');
+        return true;
+      } catch (e2) {
+        if (FeedbackRunner.isAuthFailure(e2)) throw e2;
+        logger.feedback(
+          `Post-login probe still failing for a non-auth reason (${e2.message}) — continuing`
+        );
+        return false;
+      }
+    }
+  }
+
+  /**
+   * A stale session shows up either as an auth status or as a 200 whose body is
+   * the HTML login page (JSON.parse failed). Both mean "log in again"; a 5xx or
+   * a response-shape change does not.
+   */
+  static isAuthFailure(error) {
+    if (!error) return false;
+    if (error.status === 401 || error.status === 403) return true;
+    return error.status === 200 && error.nonJson === true;
   }
 
   /**

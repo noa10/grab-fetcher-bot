@@ -475,6 +475,153 @@ module.exports = {
           assert(r.total === 1, 'would-have-written count reported');
         });
       }
+    },
+    {
+      name: 'session probe: success skips the forced login',
+      fn: async () => {
+        let logins = 0;
+        let probes = 0;
+        const runner = new FeedbackRunner({
+          serviceFactory: () => ({ fetchOverview: async () => { probes++; return {}; } }),
+          probeSettleMs: 0,
+          probeRetryMs: 0
+        });
+        runner.bot = { login: async () => { logins++; }, getPage: () => null };
+        runner.service = runner.serviceFactory(null);
+
+        const verified = await runner.verifySession();
+        assert(verified === true, 'verified');
+        assert(logins === 0, `expected no forced login, got ${logins}`);
+        assert(probes === 1, `expected one probe, got ${probes}`);
+      }
+    },
+    {
+      name: 'session probe: auth failure forces one login and re-verifies',
+      fn: async () => {
+        let logins = 0;
+        let probes = 0;
+        const services = [
+          { fetchOverview: async () => { probes++; const e = new Error('overview 401'); e.status = 401; throw e; } },
+          { fetchOverview: async () => { probes++; return {}; } }
+        ];
+        let next = 0;
+        const runner = new FeedbackRunner({
+          serviceFactory: () => services[next++],
+          probeSettleMs: 0,
+          probeRetryMs: 0
+        });
+        runner.bot = {
+          login: async (opts) => { logins++; assert(opts && opts.force === true, 'forced login'); },
+          getPage: () => null
+        };
+        runner.service = runner.serviceFactory(null);
+
+        const verified = await runner.verifySession();
+        assert(verified === true, 'verified after login');
+        assert(logins === 1, `expected one forced login, got ${logins}`);
+        assert(probes === 2, `expected two probes, got ${probes}`);
+      }
+    },
+    {
+      name: 'session probe: navigation race retries before forcing a login',
+      fn: async () => {
+        let probes = 0;
+        const runner = new FeedbackRunner({
+          serviceFactory: () => ({
+            fetchOverview: async () => {
+              probes++;
+              if (probes === 1) {
+                throw new Error('Execution context was destroyed, most likely because of a navigation.');
+              }
+              return {};
+            }
+          }),
+          probeSettleMs: 0,
+          probeRetryMs: 0
+        });
+        runner.bot = {
+          login: async () => { throw new Error('must not force a login for a navigation race'); },
+          getPage: () => null
+        };
+        runner.service = runner.serviceFactory(null);
+
+        const verified = await runner.verifySession();
+        assert(verified === true, 'verified on the retry');
+        assert(probes === 2, `expected a retry, got ${probes} probes`);
+      }
+    },
+    {
+      name: 'session probe: a non-auth outage does not force a login or fail init',
+      fn: async () => {
+        let logins = 0;
+        const runner = new FeedbackRunner({
+          serviceFactory: () => ({
+            fetchOverview: async () => {
+              const e = new Error('overview 503');
+              e.status = 503;
+              e.nonJson = false;
+              throw e;
+            }
+          }),
+          probeSettleMs: 0,
+          probeRetryMs: 0
+        });
+        runner.bot = { login: async () => { logins++; }, getPage: () => null };
+        runner.service = runner.serviceFactory(null);
+
+        const verified = await runner.verifySession();
+        assert(verified === false, 'not verified, but not fatal');
+        assert(logins === 0, `expected no forced login, got ${logins}`);
+      }
+    },
+    {
+      name: 'session probe: a post-login non-auth failure continues instead of throwing',
+      fn: async () => {
+        let logins = 0;
+        let probes = 0;
+        const services = [
+          { fetchOverview: async () => { probes++; const e = new Error('overview 401'); e.status = 401; throw e; } },
+          { fetchOverview: async () => { probes++; const e = new Error('overview 500'); e.status = 500; throw e; } }
+        ];
+        let next = 0;
+        const runner = new FeedbackRunner({
+          serviceFactory: () => services[next++],
+          probeSettleMs: 0,
+          probeRetryMs: 0
+        });
+        runner.bot = { login: async () => { logins++; }, getPage: () => null };
+        runner.service = runner.serviceFactory(null);
+
+        const verified = await runner.verifySession();
+        assert(verified === false, 'continues without verification');
+        assert(logins === 1, `expected one forced login, got ${logins}`);
+        assert(probes === 2, `expected two probes, got ${probes}`);
+      }
+    },
+    {
+      name: 'session probe: a still-auth-failing session after login throws',
+      fn: async () => {
+        const services = [
+          { fetchOverview: async () => { const e = new Error('overview 401'); e.status = 401; throw e; } },
+          { fetchOverview: async () => { const e = new Error('overview 403'); e.status = 403; throw e; } }
+        ];
+        let next = 0;
+        const runner = new FeedbackRunner({
+          serviceFactory: () => services[next++],
+          probeSettleMs: 0,
+          probeRetryMs: 0
+        });
+        runner.bot = { login: async () => {}, getPage: () => null };
+        runner.service = runner.serviceFactory(null);
+
+        let threw = null;
+        try {
+          await runner.verifySession();
+        } catch (e) {
+          threw = e;
+        }
+        assert(threw && threw.status === 403, `expected the 403 to escape, got ${threw && threw.status}`);
+      }
     }
   ]
 };
