@@ -337,9 +337,13 @@ class GrabBot {
       // device event at Grab. Callers that have just proved the session is stale
       // (e.g. the feedback runner's overview probe) pass { force: true } to skip
       // the reuse check and go straight to credentials.
-      const force = options === true || options.force === true;
+      const force = options?.force === true;
       if (force) {
         logger.puppeteer('Forced login requested — skipping session reuse');
+        // Keep the device identity even though we are not reusing the session:
+        // the snapshot carries the device cookie, and a cold-profile
+        // login({ force: true }) must not look like a brand-new device.
+        await this.restoreCookies();
       } else if (await this.tryReuseSession()) {
         return true;
       }

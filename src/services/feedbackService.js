@@ -301,7 +301,12 @@ class FeedbackService {
     });
 
     if (result.status !== 200 || !result.json?.feedbackOverview) {
-      throw new Error(`Feedback overview API returned ${result.status}: ${result.text}`);
+      const error = new Error(`Feedback overview API returned ${result.status}: ${result.text}`);
+      // Callers classify auth failures from these: 401/403, or a 200 HTML body
+      // (the login page) rather than JSON.
+      error.status = result.status;
+      error.nonJson = result.json === null;
+      throw error;
     }
 
     const ov = result.json.feedbackOverview;
